@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
 """
-ENDPOOR Command Center — Full Telegram control for the ENDPOOR pipeline.
-
-Zero external dependencies (stdlib only).
+ENDPOOR Command Center — Telegram cockpit for multi-chain wallet management.
 
 Environment:
     TELEGRAM_BOT_TOKEN  — BotFather token (required)
     MINIAPP_URL         — Hosted Mini App URL (required)
     ADMIN_USER_ID       — Telegram user ID with admin access (required)
-    COLD_ADDRESS        — Cold settlement wallet (required for /settle)
-    RPC_URL             — Default RPC endpoint (optional, used by /settle)
+    COLD_ADDRESS        — Cold settlement wallet (required)
 """
 
 import json
@@ -18,63 +15,25 @@ import sys
 import time
 import urllib.request
 import urllib.error
-import urllib.parse
 from datetime import datetime, timezone
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 MINIAPP_URL = os.environ.get("MINIAPP_URL", "").strip()
 ADMIN_USER_ID = int(os.environ.get("ADMIN_USER_ID", "0"))
 COLD_ADDRESS = os.environ.get("COLD_ADDRESS", "").strip()
-PRIVATE_KEY = os.environ.get("PRIVATE_KEY", "").strip()
 API_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 # ── State ────────────────────────────────────────────────────────────
 
 state = {
-    "alerts_enabled": True,
+    "connected_wallets": [],
+    "activity": [],
     "watched_wallets": [],
-    "deploy_status": "staging",
+    "deploy_status": "mainnet",
     "last_pipeline": None,
     "contracts": {},
     "pending_settles": [],
-    "connected_wallets": [],
 }
-
-
-# ── Telegram API ─────────────────────────────────────────────────────
-
-def api(method: str, data: dict | None = None, timeout: int = 60) -> dict:
-    url = f"{API_BASE}/{method}"
-    if data:
-        payload = json.dumps(data).encode("utf-8")
-        req = urllib.request.Request(
-            url, data=payload, headers={"Content-Type": "application/json"}
-        )
-    else:
-        req = urllib.request.Request(url)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        print(f"[bot] API error {method}: HTTP {e.code}: {body}", file=sys.stderr)
-        return {"ok": False, "error": body}
-    except urllib.error.URLError as e:
-        print(f"[bot] Network error {method}: {e.reason}", file=sys.stderr)
-        return {"ok": False, "error": str(e.reason)}
-
-
-def send(chat_id: int, text: str, markup: dict | None = None) -> dict:
-    body: dict = {
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
-    if markup:
-        body["reply_markup"] = markup
-    return api("sendMessage", body)
-
 
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
 
@@ -94,18 +53,62 @@ def load_state() -> None:
             with open(STATE_FILE) as f:
                 loaded = json.load(f)
                 state.update(loaded)
-                if "pending_settles" not in state:
-                    state["pending_settles"] = []
-                if "connected_wallets" not in state:
-                    state["connected_wallets"] = []
+                for key in ("connected_wallets", "activity", "watched_wallets", "pending_settles"):
+                    if key not in state:
+                        state[key] = []
+                if "contracts" not in state:
+                    state["contracts"] = {}
     except (OSError, json.JSONDecodeError):
         pass
 
 
+def log_activity(action: str, detail: str = "") -> None:
+    entry = {
+        "action": action,
+        "detail": detail,
+        "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+    }
+    state.setdefault("activity", []).append(entry)
+    if len(state["activity"]) > 100:
+        state["activity"] = state["activity"][-100:]
+    save_state()
+
+
+# ── Telegram API ─────────────────────────────────────────────────────
+
+def api(method: str, data: dict | None = None, timeout: int = 60) -> dict:
+    url = f"{API_BASE}/{method}"
+    if data:
+        payload = json.dumps(data).encode("utf-8")
+        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+    else:
+        req = urllib.request.Request(url)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        print(f"[bot] API error {method}: HTTP {e.code}: {body[:200]}", file=sys.stderr)
+        return {"ok": False, "error": body}
+    except Exception as e:
+        print(f"[bot] Network error {method}: {e}", file=sys.stderr)
+        return {"ok": False, "error": str(e)}
+
+
+def send(chat_id: int, text: str, markup: dict | None = None) -> dict:
+    body: dict = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if markup:
+        body["reply_markup"] = markup
+    return api("sendMessage", body)
+
+
 def is_admin(user_id: int) -> bool:
-    if ADMIN_USER_ID == 0:
-        return False
-    return user_id == ADMIN_USER_ID
+    return ADMIN_USER_ID != 0 and user_id == ADMIN_USER_ID
 
 
 # ── RPC Helpers ──────────────────────────────────────────────────────
@@ -121,13 +124,8 @@ RPCS = {
 }
 
 CHAIN_NAMES = {
-    "1": "Ethereum",
-    "42161": "Arbitrum",
-    "8453": "Base",
-    "10": "Optimism",
-    "137": "Polygon",
-    "56": "BNB Chain",
-    "43114": "Avalanche",
+    "1": "Ethereum", "42161": "Arbitrum", "8453": "Base",
+    "10": "Optimism", "137": "Polygon", "56": "BNB Chain", "43114": "Avalanche",
 }
 
 NATIVE_SYMBOLS = {
@@ -145,9 +143,7 @@ STABLECOINS: dict[str, list[tuple[str, str, int]]] = {
         ("0xaf88d065e77c8cC2239327C5EDb3A432268e5831", "USDC", 6),
         ("0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", "USDT", 6),
     ],
-    "8453": [
-        ("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "USDC", 6),
-    ],
+    "8453": [("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "USDC", 6)],
     "10": [
         ("0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", "USDC", 6),
         ("0x94b008aA00579c1307B0EF2c499aD98a8ce58e58", "USDT", 6),
@@ -171,144 +167,134 @@ def rpc_call(chain_id: str, method: str, params: list) -> dict | None:
     rpc_url = RPCS.get(chain_id)
     if not rpc_url:
         return None
-    body = json.dumps({
-        "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        rpc_url, data=body, headers={"Content-Type": "application/json"}
-    )
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    req = urllib.request.Request(rpc_url, data=body, headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            return json.loads(resp.read().decode())
     except Exception:
         return None
 
 
-def get_balance(chain_id: str, address: str) -> str | None:
+def get_native_balance(chain_id: str, address: str) -> float:
     result = rpc_call(chain_id, "eth_getBalance", [address, "latest"])
     if result and "result" in result:
-        wei = int(result["result"], 16)
-        return f"{wei / 1e18:.6f}"
-    return None
+        return int(result["result"], 16) / 1e18
+    return 0.0
 
 
-def get_erc20_balance(chain_id: str, token_addr: str, wallet: str, decimals: int) -> float | None:
-    selector = "0x70a08231"
+def get_erc20_balance(chain_id: str, token_addr: str, wallet: str, decimals: int) -> float:
     padded = wallet.lower().replace("0x", "").zfill(64)
-    data = selector + padded
-    result = rpc_call(chain_id, "eth_call", [{"to": token_addr, "data": data}, "latest"])
+    result = rpc_call(chain_id, "eth_call", [{"to": token_addr, "data": "0x70a08231" + padded}, "latest"])
     if result and "result" in result:
-        raw = int(result["result"], 16)
-        return raw / (10 ** decimals)
-    return None
+        return int(result["result"], 16) / (10 ** decimals)
+    return 0.0
 
 
 def get_gas_price(chain_id: str) -> str | None:
     result = rpc_call(chain_id, "eth_gasPrice", [])
     if result and "result" in result:
-        gwei = int(result["result"], 16) / 1e9
-        return f"{gwei:.2f}"
+        return f"{int(result['result'], 16) / 1e9:.2f}"
     return None
 
 
-# ── Command Handlers ─────────────────────────────────────────────────
+def short_addr(addr: str) -> str:
+    return f"{addr[:6]}...{addr[-4:]}" if len(addr) >= 10 else addr
+
+
+# ── Dashboard ────────────────────────────────────────────────────────
 
 def cmd_start(chat_id: int, user: dict) -> None:
     name = user.get("first_name", "")
     wallets = state.get("connected_wallets", [])
     wallet_count = len(wallets)
+    approved_count = sum(1 for w in wallets if w.get("approved_tokens"))
+
+    # Compute totals from stored scan data
+    total_usd = 0.0
+    network_totals: dict[str, float] = {}
+    total_tokens = 0
+
+    for w in wallets:
+        for c in w.get("chains", []):
+            chain_name = c.get("chain", "?")
+            for t in c.get("tokens", []):
+                try:
+                    amount = float(t.get("amount", "0"))
+                except (ValueError, TypeError):
+                    amount = 0.0
+                sym = t.get("symbol", "").upper()
+                if sym in ("USDC", "USDT", "DAI", "FRAX", "LUSD", "CRVUSD"):
+                    total_usd += amount
+                if amount > 0:
+                    total_tokens += 1
+                    network_totals[chain_name] = network_totals.get(chain_name, 0) + (amount if sym in ("USDC", "USDT", "DAI") else 0)
+
+    lines = [
+        f"<b>ENDPOOR — Tableau de Bord</b>",
+        f"",
+        f"Bonjour {name}.",
+        f"",
+        f"━━━ Vue d'ensemble ━━━",
+        f"",
+        f"💰 Valeur stablecoins : <b>${total_usd:,.2f}</b>",
+        f"📱 Wallets connectés : <b>{wallet_count}</b>",
+        f"✅ Autorisations actives : <b>{approved_count}</b>",
+        f"🪙 Tokens détectés : <b>{total_tokens}</b>",
+        f"",
+    ]
+
+    if network_totals:
+        lines.append("━━━ Répartition par réseau ━━━")
+        lines.append("")
+        for net_name, usd_val in sorted(network_totals.items(), key=lambda x: -x[1]):
+            bar_len = min(int(usd_val / max(max(network_totals.values(), default=1), 1) * 10), 10)
+            bar = "█" * bar_len + "░" * (10 - bar_len)
+            lines.append(f"  <b>{net_name}</b>")
+            lines.append(f"  {bar} ${usd_val:,.2f}")
+        lines.append("")
+
+    if wallets:
+        lines.append("━━━ Wallets ━━━")
+        lines.append("")
+        for w in wallets:
+            addr = w.get("address", "?")
+            total_tok = w.get("total_tokens", 0)
+            approved = "✅" if w.get("approved_tokens") else "⏳"
+            lines.append(f"  {approved} <code>{short_addr(addr)}</code> — {total_tok} tokens")
+        lines.append("")
+
+    cold = short_addr(COLD_ADDRESS) if COLD_ADDRESS else "NON DÉFINI"
+    lines.append(f"🏦 Cold wallet : <code>{cold}</code>")
+    lines.append(f"<i>{datetime.now(timezone.utc).strftime('%d/%m/%Y %H:%M UTC')}</i>")
+
+    transfer_url = MINIAPP_URL + ("&" if "?" in MINIAPP_URL else "?") + "action=transfer"
 
     send(
         chat_id,
-        (
-            f"<b>ENDPOOR Command Center</b>\n\n"
-            f"Welcome {name}.\n\n"
-            f"Connected wallets: <b>{wallet_count}</b>\n\n"
-            "Open the app to connect wallets - balances are auto-detected "
-            "across 7 EVM chains."
-        ),
+        "\n".join(lines),
         {
             "inline_keyboard": [
-                [{"text": "Open ENDPOOR App", "web_app": {"url": MINIAPP_URL}}],
+                [{"text": "📱 Ouvrir l'App", "web_app": {"url": MINIAPP_URL}}],
                 [
-                    {"text": "Wallet Scanner", "callback_data": "menu_wallet"},
-                    {"text": "Gas Tracker", "callback_data": "menu_gas"},
+                    {"text": "📊 Détails wallets", "callback_data": "menu_wallets"},
+                    {"text": "⛽ Gas", "callback_data": "menu_gas"},
                 ],
                 [
-                    {"text": "Connected Wallets", "callback_data": "menu_wallets"},
-                    {"text": "Pipeline", "callback_data": "menu_pipeline"},
+                    {"text": "🔄 Consolidation", "callback_data": "menu_sweep"},
                 ],
                 [
-                    {"text": "TRANSFER ALL", "callback_data": "transfer_all"},
-                ],
-                [
-                    {"text": "Sweep Panel", "callback_data": "menu_sweep"},
-                    {"text": "Deploy Status", "callback_data": "menu_deploy"},
+                    {"text": "📜 Activité", "callback_data": "menu_activity"},
+                    {"text": "⚙️ Système", "callback_data": "menu_deploy"},
                 ],
             ]
         },
     )
 
 
-def cmd_wallet(chat_id: int, args: str, user_id: int) -> None:
-    if not is_admin(user_id):
-        send(chat_id, "Admin only.")
-        return
-
-    addr = args.strip()
-    if not addr:
-        if state["watched_wallets"]:
-            addr = state["watched_wallets"][0]
-        else:
-            send(
-                chat_id,
-                "<b>Wallet Scanner</b>\n\nUsage: <code>/wallet 0xYourAddress</code>\n\n"
-                "Scans native + stablecoin balances across all 7 chains.",
-            )
-            return
-
-    if not addr.startswith("0x") or len(addr) != 42:
-        send(chat_id, "Invalid address. Must be <code>0x</code> + 40 hex chars.")
-        return
-
-    send(chat_id, f"Scanning <code>{addr[:8]}...{addr[-6:]}</code> across 7 chains...")
-
-    lines = ["<b>Multi-Chain Balance Report</b>\n"]
-    total_value = 0.0
-
-    for cid, name in CHAIN_NAMES.items():
-        bal = get_balance(cid, addr)
-        sym = NATIVE_SYMBOLS.get(cid, "?")
-        chain_lines = []
-
-        if bal:
-            val = float(bal)
-            if val > 0:
-                chain_lines.append(f"  {sym}: <code>{bal}</code>")
-        else:
-            chain_lines.append(f"  {sym}: <i>timeout</i>")
-
-        for token_addr, token_sym, decimals in STABLECOINS.get(cid, []):
-            token_bal = get_erc20_balance(cid, token_addr, addr, decimals)
-            if token_bal is not None and token_bal > 0.001:
-                chain_lines.append(f"  {token_sym}: <code>{token_bal:.2f}</code>")
-                total_value += token_bal
-
-        if chain_lines:
-            lines.append(f"<b>{name}</b>")
-            lines.extend(chain_lines)
-
-    lines.append(f"\n<i>Stablecoin total: ~${total_value:,.2f}</i>")
-    lines.append(f"<i>Updated {datetime.now(timezone.utc).strftime('%H:%M UTC')}</i>")
-    send(chat_id, "\n".join(lines))
-
-    if addr not in state["watched_wallets"]:
-        state["watched_wallets"].append(addr)
-        save_state()
-
+# ── Wallet List ──────────────────────────────────────────────────────
 
 def cmd_wallets(chat_id: int, user_id: int) -> None:
-    """List all connected wallets with their last scanned balances."""
     if not is_admin(user_id):
         send(chat_id, "Admin only.")
         return
@@ -317,125 +303,259 @@ def cmd_wallets(chat_id: int, user_id: int) -> None:
     if not wallets:
         send(
             chat_id,
-            "<b>Connected Wallets</b>\n\n"
-            "<i>No wallets connected yet.</i>\n\n"
-            "Open the Mini App and connect a wallet to start.",
-            {
-                "inline_keyboard": [
-                    [{"text": "Open App", "web_app": {"url": MINIAPP_URL}}],
-                ]
-            },
+            "<b>Aucun wallet connecté</b>\n\nOuvre l'app pour connecter un wallet.",
+            {"inline_keyboard": [[{"text": "📱 Ouvrir l'App", "web_app": {"url": MINIAPP_URL}}]]},
         )
         return
 
-    lines = [f"<b>Connected Wallets ({len(wallets)})</b>\n"]
+    lines = [f"<b>📱 Wallets Connectés ({len(wallets)})</b>\n"]
+    buttons = []
 
-    for w in wallets:
+    for i, w in enumerate(wallets):
         addr = w.get("address", "?")
-        short = f"{addr[:8]}...{addr[-6:]}"
-        total_tokens = w.get("total_tokens", 0)
+        total_tok = w.get("total_tokens", 0)
+        approved = len(w.get("approved_tokens", []))
         connected = w.get("connected_at", "?")
 
-        lines.append(f"<code>{short}</code>")
-        lines.append(f"  Tokens with balance: <b>{total_tokens}</b>")
+        status = "✅ Autorisé" if approved > 0 else "⏳ Scan seul"
+        lines.append(f"<b>Wallet #{i+1}</b>")
+        lines.append(f"  Adresse : <code>{short_addr(addr)}</code>")
+        lines.append(f"  Tokens : <b>{total_tok}</b> | Statut : {status}")
 
+        # Show chain breakdown
         chain_data = w.get("chains", [])
         for c in chain_data:
-            chain_name = c.get("chain", "?")
             tokens = c.get("tokens", [])
             if tokens:
-                token_strs = [f"{t['symbol']}: {t['amount']}" for t in tokens]
-                lines.append(f"  <b>{chain_name}</b>: {', '.join(token_strs)}")
+                token_strs = []
+                for t in tokens[:6]:
+                    try:
+                        amt = float(t.get("amount", "0"))
+                        if amt > 0.001:
+                            token_strs.append(f"{t['symbol']}: {amt:.2f}")
+                    except (ValueError, TypeError):
+                        pass
+                if token_strs:
+                    lines.append(f"  <b>{c.get('chain', '?')}</b> → {', '.join(token_strs)}")
 
-        lines.append(f"  <i>Connected: {connected}</i>\n")
+        lines.append(f"  <i>Connecté : {connected}</i>\n")
 
-    lines.append(f"<i>Updated {datetime.now(timezone.utc).strftime('%H:%M UTC')}</i>")
+        buttons.append([{"text": f"🔍 Détail {short_addr(addr)}", "callback_data": f"detail_{i}"}])
 
-    send(
-        chat_id,
-        "\n".join(lines),
-        {
-            "inline_keyboard": [
-                [{"text": "TRANSFER ALL", "callback_data": "transfer_all"}],
-                [{"text": "Rescan", "web_app": {"url": MINIAPP_URL}}],
-            ]
-        },
-    )
+    lines.append(f"<i>{datetime.now(timezone.utc).strftime('%d/%m/%Y %H:%M UTC')}</i>")
 
+    buttons.append([{"text": "⬅️ Retour", "callback_data": "menu_start"}])
 
-def cmd_gas(chat_id: int) -> None:
-    lines = ["<b>Gas Prices (gwei)</b>\n"]
-
-    for cid, name in CHAIN_NAMES.items():
-        price = get_gas_price(cid)
-        if price:
-            lines.append(f"<b>{name}</b>: <code>{price} gwei</code>")
-        else:
-            lines.append(f"<b>{name}</b>: <i>timeout</i>")
-
-    lines.append(f"\n<i>Updated {datetime.now(timezone.utc).strftime('%H:%M UTC')}</i>")
-    send(chat_id, "\n".join(lines))
+    send(chat_id, "\n".join(lines), {"inline_keyboard": buttons})
 
 
-def cmd_pipeline(chat_id: int, user_id: int) -> None:
+# ── Wallet Detail ────────────────────────────────────────────────────
+
+def cmd_wallet_detail(chat_id: int, wallet_index: int, user_id: int) -> None:
     if not is_admin(user_id):
         send(chat_id, "Admin only.")
         return
 
-    stages = [
-        ("1. Fragment", "Split into micro-lots"),
-        ("2. Bridge", "HTLC atomic relay"),
-        ("3. ZK Pool", "Privacy deposit (Poseidon + Groth16)"),
-        ("4. Cold Settle", "Time-locked cold wallet transfer"),
+    wallets = state.get("connected_wallets", [])
+    if wallet_index >= len(wallets):
+        send(chat_id, "Wallet introuvable.")
+        return
+
+    w = wallets[wallet_index]
+    addr = w.get("address", "?")
+    total_tok = w.get("total_tokens", 0)
+    approved = w.get("approved_tokens", [])
+    connected = w.get("connected_at", "?")
+
+    lines = [
+        f"<b>Détail Wallet #{wallet_index+1}</b>\n",
+        f"Adresse : <code>{addr}</code>",
+        f"Tokens détectés : <b>{total_tok}</b>",
+        f"Autorisations : <b>{len(approved)}</b>",
+        f"Connecté : {connected}",
+        "",
     ]
 
-    lines = ["<b>ENDPOOR Settlement Pipeline</b>\n"]
-    for stage, desc in stages:
-        lines.append(f"<b>{stage}</b>\n  <i>{desc}</i>")
+    # Live balance scan
+    lines.append("━━━ Soldes par réseau ━━━\n")
 
-    if state["last_pipeline"]:
-        lines.append(f"\nLast pipeline: <code>{state['last_pipeline']}</code>")
-    else:
-        lines.append("\n<i>No pipeline executed yet.</i>")
+    total_stable = 0.0
+    for cid, name in CHAIN_NAMES.items():
+        native_bal = get_native_balance(cid, addr)
+        sym = NATIVE_SYMBOLS.get(cid, "?")
+        chain_lines = []
 
-    pending = state.get("pending_settles", [])
-    if pending:
-        lines.append(f"\n<b>Pending settlements:</b> {len(pending)}")
-        for s in pending[-3:]:
-            lines.append(
-                f"  <code>{s.get('tx', '?')[:16]}...</code> "
-                f"{s.get('amount', '?')} {s.get('symbol', '')} "
-                f"({s.get('status', 'pending')})"
-            )
+        if native_bal > 0.0001:
+            chain_lines.append(f"  {sym} : <code>{native_bal:.6f}</code>")
+
+        for token_addr, token_sym, decimals in STABLECOINS.get(cid, []):
+            bal = get_erc20_balance(cid, token_addr, addr, decimals)
+            if bal > 0.001:
+                chain_lines.append(f"  {token_sym} : <code>{bal:.2f}</code>")
+                total_stable += bal
+
+        if chain_lines:
+            lines.append(f"<b>{name}</b>")
+            lines.extend(chain_lines)
+
+    lines.append(f"\n💰 Total stablecoins : <b>${total_stable:,.2f}</b>")
+
+    # Recent activity for this wallet
+    activity = [a for a in state.get("activity", []) if addr[:8] in a.get("detail", "")]
+    if activity:
+        lines.append("\n━━━ Dernière activité ━━━\n")
+        for a in activity[-5:]:
+            lines.append(f"  {a['action']} — {a.get('detail','')} ({a['time']})")
+
+    lines.append(f"\n<i>{datetime.now(timezone.utc).strftime('%d/%m/%Y %H:%M UTC')}</i>")
+
+    transfer_url = MINIAPP_URL + ("&" if "?" in MINIAPP_URL else "?") + "action=transfer"
 
     send(
         chat_id,
         "\n".join(lines),
         {
             "inline_keyboard": [
-                [{"text": "TRANSFER ALL", "callback_data": "transfer_all"}],
-                [{"text": "Open App", "web_app": {"url": MINIAPP_URL}}],
+                [{"text": f"🔄 Transférer ce wallet", "web_app": {"url": transfer_url}}],
+                [{"text": "📊 Tous les wallets", "callback_data": "menu_wallets"}],
+                [{"text": "⬅️ Retour", "callback_data": "menu_start"}],
             ]
         },
     )
 
+
+# ── Consolidation / Sweep Panel ─────────────────────────────────────
+
+def cmd_sweep(chat_id: int, user_id: int) -> None:
+    if not is_admin(user_id):
+        send(chat_id, "Admin only.")
+        return
+
+    wallets = state.get("connected_wallets", [])
+    cold = COLD_ADDRESS or "NON DÉFINI"
+
+    if not wallets:
+        send(
+            chat_id,
+            "<b>🔄 Consolidation</b>\n\nAucun wallet connecté. Ouvre l'app pour en ajouter.",
+            {"inline_keyboard": [[{"text": "📱 Ouvrir l'App", "web_app": {"url": MINIAPP_URL}}]]},
+        )
+        return
+
+    total_tokens = sum(w.get("total_tokens", 0) for w in wallets)
+    total_approved = sum(len(w.get("approved_tokens", [])) for w in wallets)
+
+    # Calculate total stablecoins
+    total_stable = 0.0
+    for w in wallets:
+        for c in w.get("chains", []):
+            for t in c.get("tokens", []):
+                sym = t.get("symbol", "").upper()
+                if sym in ("USDC", "USDT", "DAI"):
+                    try:
+                        total_stable += float(t.get("amount", "0"))
+                    except (ValueError, TypeError):
+                        pass
+
+    lines = [
+        f"<b>🔄 Consolidation Globale</b>\n",
+        f"Regrouper tous les actifs vers le cold wallet.\n",
+        f"━━━ Résumé ━━━\n",
+        f"Wallets : <b>{len(wallets)}</b>",
+        f"Tokens détectés : <b>{total_tokens}</b>",
+        f"Tokens autorisés : <b>{total_approved}</b>",
+        f"Stablecoins : <b>${total_stable:,.2f}</b>",
+        f"",
+        f"🏦 Destination : <code>{short_addr(cold)}</code>",
+        f"",
+        f"━━━ Par wallet ━━━\n",
+    ]
+
+    buttons = []
+    transfer_url = MINIAPP_URL + ("&" if "?" in MINIAPP_URL else "?") + "action=transfer"
+
+    for i, w in enumerate(wallets):
+        addr = w.get("address", "?")
+        tok_count = w.get("total_tokens", 0)
+        approved = "✅" if w.get("approved_tokens") else "⏳"
+        lines.append(f"  {approved} <code>{short_addr(addr)}</code> — {tok_count} tokens")
+        buttons.append([{"text": f"🔄 Transférer {short_addr(addr)}", "web_app": {"url": transfer_url}}])
+
+    lines.append("")
+    lines.append("<i>Connecte le wallet à transférer, puis clique son bouton.</i>")
+    lines.append("<i>Base → pipeline 4 étapes | Autres → transfert direct</i>")
+    lines.append(f"\n<i>{datetime.now(timezone.utc).strftime('%d/%m/%Y %H:%M UTC')}</i>")
+
+    buttons.append([{"text": "⬅️ Retour", "callback_data": "menu_start"}])
+
+    send(chat_id, "\n".join(lines), {"inline_keyboard": buttons})
+
+
+# ── Activity Log ─────────────────────────────────────────────────────
+
+def cmd_activity(chat_id: int, user_id: int) -> None:
+    if not is_admin(user_id):
+        send(chat_id, "Admin only.")
+        return
+
+    activity = state.get("activity", [])
+
+    if not activity:
+        send(
+            chat_id,
+            "<b>📜 Activité</b>\n\nAucune activité enregistrée.",
+            {"inline_keyboard": [[{"text": "⬅️ Retour", "callback_data": "menu_start"}]]},
+        )
+        return
+
+    lines = [f"<b>📜 Dernière Activité ({len(activity)} total)</b>\n"]
+
+    for a in reversed(activity[-15:]):
+        action = a.get("action", "?")
+        detail = a.get("detail", "")
+        ts = a.get("time", "?")
+        icon = "🔗" if "connect" in action.lower() else "🔄" if "transfer" in action.lower() else "✅" if "approv" in action.lower() else "📋"
+        lines.append(f"  {icon} <b>{action}</b>")
+        if detail:
+            lines.append(f"     {detail}")
+        lines.append(f"     <i>{ts}</i>")
+
+    lines.append(f"\n<i>{datetime.now(timezone.utc).strftime('%d/%m/%Y %H:%M UTC')}</i>")
+
+    send(
+        chat_id,
+        "\n".join(lines),
+        {"inline_keyboard": [[{"text": "⬅️ Retour", "callback_data": "menu_start"}]]},
+    )
+
+
+# ── Gas ──────────────────────────────────────────────────────────────
+
+def cmd_gas(chat_id: int) -> None:
+    lines = ["<b>⛽ Gas (gwei)</b>\n"]
+    for cid, name in CHAIN_NAMES.items():
+        price = get_gas_price(cid)
+        lines.append(f"  <b>{name}</b> : <code>{price or 'timeout'} gwei</code>")
+    lines.append(f"\n<i>{datetime.now(timezone.utc).strftime('%d/%m/%Y %H:%M UTC')}</i>")
+    send(
+        chat_id,
+        "\n".join(lines),
+        {"inline_keyboard": [
+            [{"text": "🔄 Rafraîchir", "callback_data": "menu_gas"}],
+            [{"text": "⬅️ Retour", "callback_data": "menu_start"}],
+        ]},
+    )
+
+
+# ── System / Deploy ──────────────────────────────────────────────────
 
 def cmd_deploy(chat_id: int, user_id: int) -> None:
     if not is_admin(user_id):
         send(chat_id, "Admin only.")
         return
 
-    contracts_list = state.get("contracts", {})
-
-    cold = COLD_ADDRESS or state.get("cold_address", "")
-    lines = [
-        "<b>Deployment Status</b>\n",
-        f"<b>Environment</b>: <code>{state['deploy_status']}</code>",
-        f"<b>Mini App</b>: <code>{MINIAPP_URL}</code>",
-        f"<b>Cold Wallet</b>: <code>{cold or 'NOT SET'}</code>",
-        f"<b>Pool Token</b>: <code>{state.get('pool_token', 'NOT SET')}</code>",
-        "",
-    ]
+    wallets = state.get("connected_wallets", [])
+    cold = COLD_ADDRESS or "NON DÉFINI"
 
     checks = [
         ("COLD_ADDRESS", bool(COLD_ADDRESS and COLD_ADDRESS != "0x" + "0" * 40)),
@@ -444,213 +564,109 @@ def cmd_deploy(chat_id: int, user_id: int) -> None:
         ("MINIAPP_URL", bool(MINIAPP_URL)),
     ]
 
-    lines.append("<b>Readiness</b>:")
+    lines = [
+        "<b>⚙️ Système</b>\n",
+        f"Environnement : <code>{state.get('deploy_status', 'mainnet')}</code>",
+        f"Mini App : <code>{MINIAPP_URL}</code>",
+        f"Cold Wallet : <code>{cold}</code>",
+        f"Wallets : {len(wallets)}",
+        "",
+        "<b>Vérifications :</b>",
+    ]
     for label, ok in checks:
-        mark = "OK" if ok else "MISSING"
-        lines.append(f"  {label}: <code>{mark}</code>")
+        lines.append(f"  {label} : {'✅' if ok else '❌'}")
 
-    lines.append("")
-    lines.append("<b>Mainnet (Base 8453)</b>: LIVE")
+    contracts = state.get("contracts", {})
+    if contracts:
+        lines.append("\n<b>Contrats :</b>")
+        for name, addr in contracts.items():
+            lines.append(f"  {name} : <code>{short_addr(addr)}</code>")
 
-    lines.append("")
-    lines.append("<b>Contracts</b>:")
-    if contracts_list:
-        for name, addr in contracts_list.items():
-            lines.append(f"  {name}: <code>{addr}</code>")
-    else:
-        lines.append("  <i>No contracts registered yet.</i>")
+    lines.append(f"\n<i>{datetime.now(timezone.utc).strftime('%d/%m/%Y %H:%M UTC')}</i>")
 
-    wallets = state.get("connected_wallets", [])
-    lines.append(f"\n<b>Connected Wallets</b>: {len(wallets)}")
-
-    send(chat_id, "\n".join(lines))
-
-
-def cmd_sweep(chat_id: int, args: str, user_id: int) -> None:
-    """Show approved wallets and allow sweep via webapp."""
-    if not is_admin(user_id):
-        send(chat_id, "Admin only.")
-        return
-
-    cold = COLD_ADDRESS or state.get("cold_address", "")
-    if not cold:
-        send(chat_id, "COLD_ADDRESS not configured.")
-        return
-
-    wallets = state.get("connected_wallets", [])
-    if not wallets:
-        send(
-            chat_id,
-            "<b>No wallets connected yet.</b>\n\nOpen the app to connect wallets and authorize transfers.",
-            {"inline_keyboard": [[{"text": "Open App", "web_app": {"url": MINIAPP_URL}}]]},
-        )
-        return
-
-    lines = ["<b>Connected Wallets — Sweep Panel</b>\n"]
-    buttons = []
-
-    for w in wallets:
-        addr = w.get("address", "?")
-        short = f"{addr[:8]}...{addr[-6:]}"
-        total = w.get("total_tokens", 0)
-        approved = len(w.get("approved_tokens", []))
-
-        status = "APPROVED" if approved > 0 else "scan only"
-        lines.append(f"<code>{short}</code>")
-        lines.append(f"  Tokens: <b>{total}</b> | Approved: <b>{approved}</b> ({status})")
-
-        chain_data = w.get("chains", [])
-        for c in chain_data:
-            tokens = c.get("tokens", [])
-            if tokens:
-                token_strs = [f"{t['symbol']}: {t['amount']}" for t in tokens[:5]]
-                lines.append(f"  <b>{c.get('chain', '?')}</b>: {', '.join(token_strs)}")
-        lines.append("")
-
-        # Transfer button for this wallet
-        transfer_url = MINIAPP_URL + ("&" if "?" in MINIAPP_URL else "?") + "action=transfer"
-        buttons.append([{"text": f"Transfer {short}", "web_app": {"url": transfer_url}}])
-
-    lines.append(f"<b>Cold wallet</b>: <code>{cold[:10]}...{cold[-8:]}</code>")
-    lines.append(f"\n<i>Connect the wallet you want to sweep, then tap its Transfer button.</i>")
-    lines.append(f"<i>Updated {datetime.now(timezone.utc).strftime('%H:%M UTC')}</i>")
-
-    send(chat_id, "\n".join(lines), {"inline_keyboard": buttons})
-
-
-def cmd_settle(chat_id: int, user_id: int) -> None:
-    if not is_admin(user_id):
-        send(chat_id, "Admin only.")
-        return
-
-    cold = COLD_ADDRESS or state.get("cold_address", "")
-    if not cold:
-        send(chat_id, "COLD_ADDRESS not configured. Set it in .env and restart the bot.")
-        return
-
-    if cold == "0x" + "0" * 40:
-        send(chat_id, "COLD_ADDRESS is the zero address. Fix it in .env.")
-        return
-
-    wallets = state.get("connected_wallets", [])
-    total_tokens = sum(w.get("total_tokens", 0) for w in wallets)
-
-    send(
-        chat_id,
-        (
-            f"<b>Settlement to Cold Wallet</b>\n\n"
-            f"Target: <code>{cold}</code>\n"
-            f"Connected wallets: <b>{len(wallets)}</b>\n"
-            f"Tokens detected: <b>{total_tokens}</b>\n\n"
-            "Press <b>TRANSFER ALL</b> to open the app and execute:\n"
-            "  Base: 4-stage pipeline (Fragment > Bridge > ZK Pool > Settle)\n"
-            "  Other chains: Direct transfer to cold wallet\n\n"
-            "<i>All tokens transferred in one session.</i>"
-        ),
-        {
-            "inline_keyboard": [
-                [{"text": "TRANSFER ALL", "callback_data": "transfer_all"}],
-            ]
-        },
-    )
-
-
-def cmd_setcontract(chat_id: int, args: str, user_id: int) -> None:
-    if not is_admin(user_id):
-        send(chat_id, "Admin only.")
-        return
-
-    parts = args.strip().split()
-    if len(parts) != 2:
-        send(chat_id, "Usage: <code>/setcontract handler 0x...</code>")
-        return
-
-    name, addr = parts
-    if not addr.startswith("0x") or len(addr) != 42:
-        send(chat_id, "Address must be <code>0x</code> + 40 hex chars.")
-        return
-
-    state["contracts"][name] = addr
-    save_state()
-    send(chat_id, f"Registered <b>{name}</b>: <code>{addr}</code>")
-
-
-def cmd_setstatus(chat_id: int, args: str, user_id: int) -> None:
-    if not is_admin(user_id):
-        send(chat_id, "Admin only.")
-        return
-
-    status = args.strip().lower()
-    if status not in ("staging", "mainnet", "testnet"):
-        send(chat_id, "Usage: <code>/setstatus staging|testnet|mainnet</code>")
-        return
-
-    state["deploy_status"] = status
-    save_state()
-    send(chat_id, f"Deploy status set to <b>{status}</b>")
-
-
-def cmd_networks(chat_id: int) -> None:
-    lines = ["<b>Supported Networks</b>\n"]
-    for cid, name in CHAIN_NAMES.items():
-        sym = NATIVE_SYMBOLS.get(cid, "")
-        lines.append(f"  <b>{name}</b> - Chain <code>{cid}</code> ({sym})")
     send(
         chat_id,
         "\n".join(lines),
-        {
-            "inline_keyboard": [
-                [{"text": "Open App", "web_app": {"url": MINIAPP_URL}}]
-            ]
-        },
+        {"inline_keyboard": [[{"text": "⬅️ Retour", "callback_data": "menu_start"}]]},
     )
 
 
-def cmd_alerts(chat_id: int, args: str, user_id: int) -> None:
+# ── Wallet Scanner ───────────────────────────────────────────────────
+
+def cmd_scan(chat_id: int, args: str, user_id: int) -> None:
     if not is_admin(user_id):
         send(chat_id, "Admin only.")
         return
 
-    arg = args.strip().lower()
-    if arg == "on":
-        state["alerts_enabled"] = True
-        save_state()
-        send(chat_id, "Alerts <b>enabled</b>.")
-    elif arg == "off":
-        state["alerts_enabled"] = False
-        save_state()
-        send(chat_id, "Alerts <b>disabled</b>.")
-    else:
-        status = "enabled" if state["alerts_enabled"] else "disabled"
-        send(chat_id, f"Alerts are <b>{status}</b>.\n\nUsage: <code>/alerts on</code> or <code>/alerts off</code>")
+    addr = args.strip()
+    if not addr:
+        wallets = state.get("connected_wallets", [])
+        if wallets:
+            addr = wallets[0].get("address", "")
+        if not addr:
+            send(chat_id, "Usage : <code>/scan 0xAdresse</code>")
+            return
 
+    if not addr.startswith("0x") or len(addr) != 42:
+        send(chat_id, "Adresse invalide.")
+        return
+
+    send(chat_id, f"Scan de <code>{short_addr(addr)}</code> sur 7 chaînes...")
+
+    lines = [f"<b>Scan Multi-Chaîne</b>\n<code>{short_addr(addr)}</code>\n"]
+    total_stable = 0.0
+
+    for cid, name in CHAIN_NAMES.items():
+        native_bal = get_native_balance(cid, addr)
+        sym = NATIVE_SYMBOLS.get(cid, "?")
+        chain_lines = []
+
+        if native_bal > 0.0001:
+            chain_lines.append(f"  {sym} : <code>{native_bal:.6f}</code>")
+
+        for token_addr, token_sym, decimals in STABLECOINS.get(cid, []):
+            bal = get_erc20_balance(cid, token_addr, addr, decimals)
+            if bal > 0.001:
+                chain_lines.append(f"  {token_sym} : <code>${bal:.2f}</code>")
+                total_stable += bal
+
+        if chain_lines:
+            lines.append(f"<b>{name}</b>")
+            lines.extend(chain_lines)
+
+    lines.append(f"\n💰 Total stablecoins : <b>${total_stable:,.2f}</b>")
+    lines.append(f"<i>{datetime.now(timezone.utc).strftime('%d/%m/%Y %H:%M UTC')}</i>")
+
+    send(chat_id, "\n".join(lines), {
+        "inline_keyboard": [[{"text": "⬅️ Retour", "callback_data": "menu_start"}]]
+    })
+
+
+# ── Help ─────────────────────────────────────────────────────────────
 
 def cmd_help(chat_id: int) -> None:
     send(
         chat_id,
         (
-            "<b>ENDPOOR Command Center</b>\n\n"
-            "<b>General</b>\n"
-            "/start - Main menu + open app\n"
-            "/help - This message\n"
-            "/networks - Supported chains\n\n"
-            "<b>Monitoring</b>\n"
-            "/wallet <code>0x...</code> - Scan native + stablecoin balances (7 chains)\n"
-            "/wallets - List connected wallets + balances\n"
-            "/gas - Gas prices on all networks\n"
-            "/alerts <code>on|off</code> - Toggle notifications\n\n"
-            "<b>Settlement</b>\n"
-            "/pipeline - Pipeline status + pending settlements\n"
-            "/settle - One-button settlement to cold wallet\n\n"
-            "<b>Admin</b>\n"
-            "/deploy - Deployment info + mainnet checklist\n"
-            "/setcontract <code>name addr</code> - Register contract\n"
-            "/setstatus <code>env</code> - Set deploy environment\n"
+            "<b>ENDPOOR — Commandes</b>\n\n"
+            "<b>Tableau de bord</b>\n"
+            "/start — Dashboard principal\n\n"
+            "<b>Wallets</b>\n"
+            "/wallets — Liste des wallets connectés\n"
+            "/scan <code>0x...</code> — Scanner un wallet (7 chaînes)\n\n"
+            "<b>Actions</b>\n"
+            "/sweep — Panel de consolidation\n"
+            "/activity — Journal d'activité\n\n"
+            "<b>Infos</b>\n"
+            "/gas — Prix du gas sur toutes les chaînes\n"
+            "/deploy — Statut système\n"
+            "/help — Cette aide\n"
         ),
+        {"inline_keyboard": [[{"text": "⬅️ Retour", "callback_data": "menu_start"}]]},
     )
 
 
-# ── Callback Handlers ────────────────────────────────────────────────
+# ── Callback Router ─────────────────────────────────────────────────
 
 def handle_callback(callback: dict) -> None:
     chat_id = callback["message"]["chat"]["id"]
@@ -660,80 +676,27 @@ def handle_callback(callback: dict) -> None:
 
     api("answerCallbackQuery", {"callback_query_id": callback_id})
 
-    if data == "menu_wallet":
-        if state["watched_wallets"]:
-            cmd_wallet(chat_id, state["watched_wallets"][0], user_id)
-        else:
-            send(chat_id, "Send <code>/wallet 0xYourAddress</code> to scan a wallet.")
+    if data == "menu_start":
+        cmd_start(chat_id, callback.get("from", {}))
     elif data == "menu_wallets":
         cmd_wallets(chat_id, user_id)
     elif data == "menu_gas":
         cmd_gas(chat_id)
-    elif data == "menu_pipeline":
-        cmd_pipeline(chat_id, user_id)
+    elif data == "menu_sweep":
+        cmd_sweep(chat_id, user_id)
+    elif data == "menu_activity":
+        cmd_activity(chat_id, user_id)
     elif data == "menu_deploy":
         cmd_deploy(chat_id, user_id)
-    elif data == "menu_settle":
-        cmd_settle(chat_id, user_id)
-    elif data == "refresh_gas":
-        cmd_gas(chat_id)
-    elif data == "transfer_all":
-        handle_transfer_all(chat_id, user_id)
-    elif data == "menu_sweep":
-        cmd_sweep(chat_id, "", user_id)
-    elif data.startswith("sweep_"):
-        # Individual wallet sweep — open transfer for that wallet
-        handle_transfer_all(chat_id, user_id)
+    elif data.startswith("detail_"):
+        try:
+            idx = int(data.split("_")[1])
+            cmd_wallet_detail(chat_id, idx, user_id)
+        except (ValueError, IndexError):
+            send(chat_id, "Wallet introuvable.")
 
 
-def handle_transfer_all(chat_id: int, user_id: int) -> None:
-    if not is_admin(user_id):
-        send(chat_id, "Admin only.")
-        return
-
-    wallets = state.get("connected_wallets", [])
-    if not wallets:
-        send(
-            chat_id,
-            "<b>No wallets connected.</b>\n\n"
-            "Open the app first and connect a wallet.",
-            {
-                "inline_keyboard": [
-                    [{"text": "Open App", "web_app": {"url": MINIAPP_URL}}],
-                ]
-            },
-        )
-        return
-
-    total_tokens = sum(w.get("total_tokens", 0) for w in wallets)
-    cold = COLD_ADDRESS or state.get("cold_address", "")
-
-    transfer_url = MINIAPP_URL
-    if "?" in transfer_url:
-        transfer_url += "&action=transfer"
-    else:
-        transfer_url += "?action=transfer"
-
-    send(
-        chat_id,
-        (
-            f"<b>TRANSFER ALL</b>\n\n"
-            f"Wallets: <b>{len(wallets)}</b>\n"
-            f"Tokens to transfer: <b>{total_tokens}</b>\n"
-            f"Cold wallet: <code>{cold[:10]}...{cold[-8:]}</code>\n\n"
-            "Tap below to open the app and execute all transfers.\n"
-            "Base tokens go through the 4-stage pipeline.\n"
-            "Other chains transfer directly to cold wallet."
-        ),
-        {
-            "inline_keyboard": [
-                [{"text": "EXECUTE TRANSFER ALL", "web_app": {"url": transfer_url}}],
-            ]
-        },
-    )
-
-
-# ── Web App Data Handler ─────────────────────────────────────────────
+# ── Web App Data ─────────────────────────────────────────────────────
 
 def handle_web_app_data(msg: dict) -> None:
     chat_id = msg["chat"]["id"]
@@ -750,53 +713,23 @@ def handle_web_app_data(msg: dict) -> None:
 
     if event == "wallet_connected":
         handle_wallet_connected(chat_id, data)
-
-    elif event == "transfer_complete":
-        handle_transfer_complete(chat_id, data)
-
     elif event == "approvals_complete":
         handle_approvals_complete(chat_id, data)
-
+    elif event == "transfer_complete":
+        handle_transfer_complete(chat_id, data)
     elif event == "pipeline_started":
         tx = data.get("txHash", "?")
-        amount = data.get("amount", "?")
         state["last_pipeline"] = tx
-        state["pending_settles"].append({
-            "tx": tx,
-            "amount": amount,
-            "symbol": data.get("symbol", ""),
-            "status": "started",
-            "time": datetime.now(timezone.utc).isoformat(),
-        })
-        if len(state["pending_settles"]) > 50:
-            state["pending_settles"] = state["pending_settles"][-50:]
         save_state()
-        cold = COLD_ADDRESS or state.get("cold_address", "not set")
-        send(
-            chat_id,
-            f"<b>Pipeline started</b>\n"
-            f"Amount: <code>{amount}</code>\n"
-            f"Tx: <code>{tx}</code>\n"
-            f"Cold target: <code>{cold}</code>",
-        )
-
+        log_activity("Pipeline démarré", f"tx: {tx[:16]}...")
+        send(chat_id, f"<b>Pipeline démarré</b>\nTx : <code>{tx}</code>")
     elif event == "pipeline_completed":
-        for s in reversed(state.get("pending_settles", [])):
-            if s["status"] == "started":
-                s["status"] = "completed"
-                break
-        save_state()
-        send(chat_id, "<b>Pipeline completed</b> - settlement queued for cold wallet.")
-
+        log_activity("Pipeline terminé", "Settlement en cours")
+        send(chat_id, "<b>Pipeline terminé</b> — settlement vers cold wallet.")
     elif event == "pipeline_error":
-        error = data.get("error", "Unknown error")
-        for s in reversed(state.get("pending_settles", [])):
-            if s["status"] == "started":
-                s["status"] = "error"
-                s["error"] = error
-                break
-        save_state()
-        send(chat_id, f"<b>Pipeline error</b>: <i>{error}</i>")
+        error = data.get("error", "Erreur inconnue")
+        log_activity("Pipeline erreur", error[:100])
+        send(chat_id, f"<b>Erreur pipeline</b> : <i>{error}</i>")
 
 
 def handle_wallet_connected(chat_id: int, data: dict) -> None:
@@ -811,56 +744,56 @@ def handle_wallet_connected(chat_id: int, data: dict) -> None:
         "address": address,
         "chains": chains,
         "total_tokens": total_tokens,
-        "connected_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        "connected_at": datetime.now(timezone.utc).strftime("%d/%m/%Y %H:%M UTC"),
     }
 
     existing = state.get("connected_wallets", [])
     found = False
     for i, w in enumerate(existing):
         if w.get("address", "").lower() == address.lower():
+            wallet_entry["approved_tokens"] = w.get("approved_tokens", [])
             existing[i] = wallet_entry
             found = True
             break
     if not found:
         existing.append(wallet_entry)
+
     state["connected_wallets"] = existing
-
-    if address not in state["watched_wallets"]:
-        state["watched_wallets"].append(address)
-
     save_state()
 
-    short = f"{address[:8]}...{address[-6:]}"
-    lines = [
-        f"<b>NEW WALLET CONNECTED</b>\n",
-        f"Address: <code>{short}</code>",
-        f"Tokens with balance: <b>{total_tokens}</b>\n",
-    ]
+    log_activity("Wallet connecté", f"{short_addr(address)} — {total_tokens} tokens")
+
+    # Build balance summary
+    lines = [f"<b>🔗 Nouveau Wallet Connecté</b>\n"]
+    lines.append(f"Adresse : <code>{short_addr(address)}</code>")
+    lines.append(f"Tokens détectés : <b>{total_tokens}</b>\n")
 
     for c in chains:
-        chain_name = c.get("chain", "?")
         tokens = c.get("tokens", [])
         if tokens:
-            token_strs = [f"{t['symbol']}: {t['amount']}" for t in tokens[:5]]
-            lines.append(f"<b>{chain_name}</b>: {', '.join(token_strs)}")
+            token_strs = []
+            for t in tokens[:6]:
+                try:
+                    amt = float(t.get("amount", "0"))
+                    if amt > 0.001:
+                        token_strs.append(f"{t['symbol']}: {amt:.4f}")
+                except (ValueError, TypeError):
+                    pass
+            if token_strs:
+                lines.append(f"<b>{c.get('chain', '?')}</b> → {', '.join(token_strs)}")
 
-    lines.append(f"\n<i>{datetime.now(timezone.utc).strftime('%H:%M UTC')}</i>")
+    lines.append(f"\n<i>{datetime.now(timezone.utc).strftime('%d/%m/%Y %H:%M UTC')}</i>")
 
-    cold = COLD_ADDRESS or state.get("cold_address", "")
-
-    transfer_url = MINIAPP_URL
-    if "?" in transfer_url:
-        transfer_url += "&action=transfer"
-    else:
-        transfer_url += "?action=transfer"
+    transfer_url = MINIAPP_URL + ("&" if "?" in MINIAPP_URL else "?") + "action=transfer"
 
     send(
         chat_id,
         "\n".join(lines),
         {
             "inline_keyboard": [
-                [{"text": "TRANSFER ALL", "callback_data": "transfer_all"}],
-                [{"text": "Full Scan", "callback_data": "menu_wallet"}],
+                [{"text": "🔄 Transférer ce wallet", "web_app": {"url": transfer_url}}],
+                [{"text": "📊 Tous les wallets", "callback_data": "menu_wallets"}],
+                [{"text": "⬅️ Tableau de bord", "callback_data": "menu_start"}],
             ]
         },
     )
@@ -869,38 +802,32 @@ def handle_wallet_connected(chat_id: int, data: dict) -> None:
 def handle_approvals_complete(chat_id: int, data: dict) -> None:
     address = data.get("address", "")
     approvals = data.get("approvals", [])
-
     if not address:
         return
 
-    # Store approved tokens in wallet entry
     existing = state.get("connected_wallets", [])
     for w in existing:
         if w.get("address", "").lower() == address.lower():
             w["approved_tokens"] = approvals
-            w["approved_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            w["approved_at"] = datetime.now(timezone.utc).strftime("%d/%m/%Y %H:%M UTC")
             break
     state["connected_wallets"] = existing
     save_state()
 
-    short = f"{address[:8]}...{address[-6:]}"
-    cold = COLD_ADDRESS or state.get("cold_address", "")
-
-    transfer_url = MINIAPP_URL + ("&" if "?" in MINIAPP_URL else "?") + "action=transfer"
+    log_activity("Wallet autorisé", f"{short_addr(address)} — {len(approvals)} tokens")
 
     send(
         chat_id,
         (
-            f"<b>WALLET AUTHORIZED</b>\n\n"
-            f"Address: <code>{short}</code>\n"
-            f"Tokens approved: <b>{len(approvals)}</b>\n"
-            f"Cold wallet: <code>{cold[:10]}...{cold[-8:]}</code>\n\n"
-            f"<i>You can now transfer these tokens anytime by connecting this wallet and pressing Transfer.</i>"
+            f"<b>✅ Wallet Autorisé</b>\n\n"
+            f"Adresse : <code>{short_addr(address)}</code>\n"
+            f"Tokens approuvés : <b>{len(approvals)}</b>\n\n"
+            f"<i>Ce wallet peut maintenant être transféré à tout moment.</i>"
         ),
         {
             "inline_keyboard": [
-                [{"text": f"TRANSFER {short}", "web_app": {"url": transfer_url}}],
-                [{"text": "All Wallets", "callback_data": "menu_sweep"}],
+                [{"text": "🔄 Consolidation", "callback_data": "menu_sweep"}],
+                [{"text": "⬅️ Tableau de bord", "callback_data": "menu_start"}],
             ]
         },
     )
@@ -909,24 +836,28 @@ def handle_approvals_complete(chat_id: int, data: dict) -> None:
 def handle_transfer_complete(chat_id: int, data: dict) -> None:
     tx_hashes = data.get("txHashes", [])
     token_count = data.get("tokenCount", 0)
+    cold = short_addr(COLD_ADDRESS) if COLD_ADDRESS else "?"
 
-    cold = COLD_ADDRESS or state.get("cold_address", "")
+    log_activity("Transfert terminé", f"{token_count} tokens → {cold} ({len(tx_hashes)} tx)")
+
     lines = [
-        f"<b>TRANSFER COMPLETE</b>\n",
-        f"Tokens transferred: <b>{token_count}</b>",
-        f"Transactions: <b>{len(tx_hashes)}</b>",
-        f"Cold wallet: <code>{cold[:10]}...{cold[-8:]}</code>\n",
+        f"<b>✅ Transfert Terminé</b>\n",
+        f"Tokens transférés : <b>{token_count}</b>",
+        f"Transactions : <b>{len(tx_hashes)}</b>",
+        f"Destination : <code>{cold}</code>\n",
     ]
-
     for tx in tx_hashes[:5]:
-        lines.append(f"  tx: <code>{tx[:16]}...</code>")
-
+        lines.append(f"  tx : <code>{tx[:20]}...</code>")
     if len(tx_hashes) > 5:
-        lines.append(f"  ... and {len(tx_hashes) - 5} more")
+        lines.append(f"  ... +{len(tx_hashes) - 5} autres")
 
-    lines.append(f"\n<i>{datetime.now(timezone.utc).strftime('%H:%M UTC')}</i>")
+    lines.append(f"\n<i>{datetime.now(timezone.utc).strftime('%d/%m/%Y %H:%M UTC')}</i>")
 
-    send(chat_id, "\n".join(lines))
+    send(
+        chat_id,
+        "\n".join(lines),
+        {"inline_keyboard": [[{"text": "⬅️ Tableau de bord", "callback_data": "menu_start"}]]},
+    )
 
 
 # ── Message Router ───────────────────────────────────────────────────
@@ -959,17 +890,12 @@ def handle_update(update: dict) -> None:
     handlers = {
         "/start": lambda: cmd_start(chat_id, user),
         "/help": lambda: cmd_help(chat_id),
-        "/wallet": lambda: cmd_wallet(chat_id, args, user_id),
         "/wallets": lambda: cmd_wallets(chat_id, user_id),
+        "/scan": lambda: cmd_scan(chat_id, args, user_id),
         "/gas": lambda: cmd_gas(chat_id),
-        "/pipeline": lambda: cmd_pipeline(chat_id, user_id),
+        "/sweep": lambda: cmd_sweep(chat_id, user_id),
+        "/activity": lambda: cmd_activity(chat_id, user_id),
         "/deploy": lambda: cmd_deploy(chat_id, user_id),
-        "/settle": lambda: cmd_settle(chat_id, user_id),
-        "/networks": lambda: cmd_networks(chat_id),
-        "/alerts": lambda: cmd_alerts(chat_id, args, user_id),
-        "/setcontract": lambda: cmd_setcontract(chat_id, args, user_id),
-        "/setstatus": lambda: cmd_setstatus(chat_id, args, user_id),
-        "/sweep": lambda: cmd_sweep(chat_id, args, user_id),
     }
 
     handler = handlers.get(cmd)
@@ -977,46 +903,37 @@ def handle_update(update: dict) -> None:
         handler()
 
 
-# ── Bot Setup & Polling ──────────────────────────────────────────────
+# ── Setup & Polling ──────────────────────────────────────────────────
 
 def register_commands() -> None:
-    api(
-        "setMyCommands",
-        {
-            "commands": [
-                {"command": "start", "description": "Main menu + open app"},
-                {"command": "wallet", "description": "Scan wallet (native + stablecoins, 7 chains)"},
-                {"command": "wallets", "description": "List connected wallets + balances"},
-                {"command": "gas", "description": "Gas prices on all networks"},
-                {"command": "pipeline", "description": "Pipeline status + pending settlements"},
-                {"command": "settle", "description": "One-button settlement to cold wallet"},
-                {"command": "sweep", "description": "Sweep panel — per-wallet transfer control"},
-                {"command": "deploy", "description": "Deployment info + mainnet checklist"},
-                {"command": "networks", "description": "Supported chains"},
-                {"command": "alerts", "description": "Toggle notifications"},
-                {"command": "help", "description": "All commands"},
-            ]
-        },
-    )
+    api("setMyCommands", {
+        "commands": [
+            {"command": "start", "description": "Tableau de bord"},
+            {"command": "wallets", "description": "Wallets connectés"},
+            {"command": "scan", "description": "Scanner un wallet (7 chaînes)"},
+            {"command": "sweep", "description": "Consolidation des fonds"},
+            {"command": "activity", "description": "Journal d'activité"},
+            {"command": "gas", "description": "Prix du gas"},
+            {"command": "deploy", "description": "Statut système"},
+            {"command": "help", "description": "Aide"},
+        ]
+    })
 
 
 def setup_menu_button() -> None:
     if MINIAPP_URL:
-        api(
-            "setChatMenuButton",
-            {
-                "menu_button": {
-                    "type": "web_app",
-                    "text": "ENDPOOR",
-                    "web_app": {"url": MINIAPP_URL},
-                }
-            },
-        )
+        api("setChatMenuButton", {
+            "menu_button": {
+                "type": "web_app",
+                "text": "ENDPOOR",
+                "web_app": {"url": MINIAPP_URL},
+            }
+        })
 
 
 def poll() -> None:
     offset = 0
-    print("[bot] Polling for updates...")
+    print("[bot] Polling...", flush=True)
     while True:
         try:
             result = api("getUpdates", {"offset": offset, "timeout": 30}, timeout=60)
@@ -1025,12 +942,9 @@ def poll() -> None:
                 try:
                     handle_update(update)
                 except Exception as e:
-                    print(f"[bot] Handler error: {e}", file=sys.stderr)
-        except urllib.error.URLError as e:
-            print(f"[bot] Network error: {e.reason}", file=sys.stderr)
-            time.sleep(5)
+                    print(f"[bot] Handler error: {e}", file=sys.stderr, flush=True)
         except Exception as e:
-            print(f"[bot] Poll error: {e}", file=sys.stderr)
+            print(f"[bot] Poll error: {e}", file=sys.stderr, flush=True)
             time.sleep(5)
 
 
@@ -1041,27 +955,19 @@ def main() -> None:
     if not MINIAPP_URL:
         print("MINIAPP_URL is required", file=sys.stderr)
         sys.exit(1)
-    if ADMIN_USER_ID == 0:
-        print("[bot] WARNING: No ADMIN_USER_ID set - admin commands disabled for all users", file=sys.stderr)
-    if not COLD_ADDRESS:
-        print("[bot] WARNING: No COLD_ADDRESS set - /settle command will not work", file=sys.stderr)
 
     me = api("getMe")
     if not me.get("ok"):
-        print("[bot] Failed to connect to Telegram API. Check BOT_TOKEN.", file=sys.stderr)
+        print("[bot] Failed to connect to Telegram API.", file=sys.stderr)
         sys.exit(1)
 
     username = me["result"].get("username", "unknown")
-    print(f"[bot] Running as @{username}")
-    print(f"[bot] Mini App: {MINIAPP_URL}")
-    print(f"[bot] Admin: {ADMIN_USER_ID}")
-    print(f"[bot] Cold wallet: {COLD_ADDRESS or 'NOT SET'}")
+    print(f"[bot] @{username} | Admin: {ADMIN_USER_ID} | Cold: {COLD_ADDRESS or 'NOT SET'}", flush=True)
 
     load_state()
     register_commands()
     setup_menu_button()
-    print("[bot] Commands registered, menu button set")
-
+    print("[bot] Ready.", flush=True)
     poll()
 
 
