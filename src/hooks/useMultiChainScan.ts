@@ -52,76 +52,90 @@ export function useMultiChainScan() {
 
     const results: ChainBalances[] = [];
 
+    const CHAIN_TIMEOUT = 12_000;
+
+    function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+      return Promise.race([
+        promise,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), ms)),
+      ]);
+    }
+
     const settled = await Promise.allSettled(
-      ALL_CHAIN_IDS.map(async (chainId) => {
-        const client = MULTICHAIN_CLIENTS[chainId];
-        if (!client) return null;
+      ALL_CHAIN_IDS.map((chainId) =>
+        withTimeout(
+          (async () => {
+            const client = MULTICHAIN_CLIENTS[chainId];
+            if (!client) return null;
 
-        const registryTokens = getEligibleTokens(chainId);
-        const nativeSym = NATIVE_SYMBOLS[chainId] ?? "ETH";
+            const registryTokens = getEligibleTokens(chainId);
+            const nativeSym = NATIVE_SYMBOLS[chainId] ?? "ETH";
 
-        let nativeBalance = 0n;
-        try {
-          nativeBalance = await (client as any).getBalance({ address });
-        } catch {}
+            let nativeBalance = 0n;
+            try {
+              nativeBalance = await (client as any).getBalance({ address });
+            } catch {}
 
-        const tokens: ScannedToken[] = [];
+            const tokens: ScannedToken[] = [];
 
-        if (registryTokens.length > 0) {
-          try {
-            const balanceCalls = registryTokens.map((t) => ({
-              address: t.address,
-              abi: ERC20_ABI,
-              functionName: "balanceOf" as const,
-              args: [address] as readonly [Address],
-            }));
+            if (registryTokens.length > 0) {
+              try {
+                const balanceCalls = registryTokens.map((t) => ({
+                  address: t.address,
+                  abi: ERC20_ABI,
+                  functionName: "balanceOf" as const,
+                  args: [address] as readonly [Address],
+                }));
 
-            const multicallResults = await (client as any).multicall({
-              contracts: balanceCalls,
-              allowFailure: true,
-            });
+                const multicallResults = await (client as any).multicall({
+                  contracts: balanceCalls,
+                  allowFailure: true,
+                });
 
-            for (let i = 0; i < registryTokens.length; i++) {
-              const r = multicallResults[i];
-              const tok = registryTokens[i];
-              const bal =
-                r && r.status === "success" ? (r.result as bigint) : 0n;
-              tokens.push({
-                address: tok.address,
-                symbol: tok.symbol,
-                decimals: tok.decimals,
-                balance: bal,
-                formatted: formatUnits(bal, tok.decimals),
-                category: tok.category,
-              });
+                for (let i = 0; i < registryTokens.length; i++) {
+                  const r = multicallResults[i];
+                  const tok = registryTokens[i];
+                  const bal =
+                    r && r.status === "success" ? (r.result as bigint) : 0n;
+                  tokens.push({
+                    address: tok.address,
+                    symbol: tok.symbol,
+                    decimals: tok.decimals,
+                    balance: bal,
+                    formatted: formatUnits(bal, tok.decimals),
+                    category: tok.category,
+                  });
+                }
+              } catch {
+                for (const tok of registryTokens) {
+                  tokens.push({
+                    address: tok.address,
+                    symbol: tok.symbol,
+                    decimals: tok.decimals,
+                    balance: 0n,
+                    formatted: "0",
+                    category: tok.category,
+                  });
+                }
+              }
             }
-          } catch {
-            for (const tok of registryTokens) {
-              tokens.push({
-                address: tok.address,
-                symbol: tok.symbol,
-                decimals: tok.decimals,
-                balance: 0n,
-                formatted: "0",
-                category: tok.category,
-              });
-            }
-          }
-        }
 
-        const hasValue =
-          nativeBalance > 0n || tokens.some((t) => t.balance > 0n);
+            const hasValue =
+              nativeBalance > 0n || tokens.some((t) => t.balance > 0n);
 
-        return {
-          chainId,
-          chainName: CHAIN_NAMES[chainId] ?? `Chain ${chainId}`,
-          nativeSymbol: nativeSym,
-          nativeBalance,
-          nativeFormatted: formatEther(nativeBalance),
-          tokens,
-          hasValue,
-        } satisfies ChainBalances;
-      }),
+            return {
+              chainId,
+              chainName: CHAIN_NAMES[chainId] ?? `Chain ${chainId}`,
+              nativeSymbol: nativeSym,
+              nativeBalance,
+              nativeFormatted: formatEther(nativeBalance),
+              tokens,
+              hasValue,
+            } satisfies ChainBalances;
+          })(),
+          CHAIN_TIMEOUT,
+        ),
+      ),
     );
 
     for (const r of settled) {

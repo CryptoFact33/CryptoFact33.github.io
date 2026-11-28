@@ -24,7 +24,7 @@ const clients: Record<number, PublicClient> = {};
 for (const { chain, rpc } of CHAIN_RPCS) {
   clients[chain.id] = createPublicClient({
     chain,
-    transport: http(rpc),
+    transport: http(rpc, { timeout: 8_000 }),
     batch: { multicall: true },
   }) as PublicClient;
 }
