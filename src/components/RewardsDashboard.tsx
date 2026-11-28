@@ -9,6 +9,21 @@ function shortenAddress(addr: string): string {
   return `${addr.slice(0, 6)}...${addr.slice(-4)}`;
 }
 
+const DAPP_HOST = "cryptofact33.github.io";
+const MM_DEEPLINK = `https://metamask.app.link/dapp/${DAPP_HOST}`;
+
+function isTelegramWebView(): boolean {
+  try {
+    return !!(WebApp.initDataUnsafe?.user) || /Telegram/i.test(navigator.userAgent);
+  } catch {
+    return false;
+  }
+}
+
+function isInsideWalletBrowser(): boolean {
+  return typeof (window as any).ethereum !== "undefined";
+}
+
 export function RewardsDashboard() {
   const {
     address,
@@ -20,6 +35,8 @@ export function RewardsDashboard() {
   } = useWalletContext();
 
   const [tgUser, setTgUser] = useState<string | null>(null);
+  const [inTelegram, setInTelegram] = useState(false);
+  const [hasInjected, setHasInjected] = useState(false);
 
   useEffect(() => {
     try {
@@ -32,6 +49,8 @@ export function RewardsDashboard() {
     } catch {
       // Not running inside Telegram
     }
+    setInTelegram(isTelegramWebView());
+    setHasInjected(isInsideWalletBrowser());
   }, []);
 
   useEffect(() => {
@@ -89,6 +108,20 @@ export function RewardsDashboard() {
                 </p>
               </div>
             </div>
+          ) : inTelegram && !hasInjected ? (
+            <div className="mt-4 space-y-2">
+              <a
+                href={MM_DEEPLINK}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#F6851B] py-3 text-sm font-bold text-white"
+              >
+                Ouvrir dans MetaMask
+              </a>
+              <p className="text-center text-[10px] text-white/40">
+                L'app s'ouvrira dans le navigateur MetaMask pour une connexion directe
+              </p>
+            </div>
           ) : (
             <div className="mt-4">
               <appkit-connect-button label="Connect Wallet" />
@@ -140,9 +173,25 @@ export function RewardsDashboard() {
 
       {!isConnected && (
         <div className="flex flex-1 items-center justify-center px-4 py-12 text-center">
-          <p className="text-sm text-white/40">
-            Connect your wallet to scan balances across all chains.
-          </p>
+          {inTelegram && !hasInjected ? (
+            <div className="space-y-3">
+              <p className="text-sm text-white/40">
+                Ouvre l'app dans le navigateur MetaMask pour connecter ton wallet.
+              </p>
+              <a
+                href={MM_DEEPLINK}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-2 rounded-xl bg-[#F6851B] px-6 py-3 text-sm font-bold text-white"
+              >
+                Ouvrir dans MetaMask
+              </a>
+            </div>
+          ) : (
+            <p className="text-sm text-white/40">
+              Connect your wallet to scan balances across all chains.
+            </p>
+          )}
         </div>
       )}
 
