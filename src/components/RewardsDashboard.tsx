@@ -24,6 +24,14 @@ function isInsideWalletBrowser(): boolean {
   return typeof (window as any).ethereum !== "undefined";
 }
 
+function openInMetaMask() {
+  try {
+    WebApp.openLink(MM_DEEPLINK);
+  } catch {
+    window.open(MM_DEEPLINK, "_blank");
+  }
+}
+
 export function RewardsDashboard() {
   const {
     address,
@@ -110,14 +118,12 @@ export function RewardsDashboard() {
             </div>
           ) : inTelegram && !hasInjected ? (
             <div className="mt-4 space-y-2">
-              <a
-                href={MM_DEEPLINK}
-                target="_blank"
-                rel="noopener noreferrer"
+              <button
+                onClick={openInMetaMask}
                 className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#F6851B] py-3 text-sm font-bold text-white"
               >
                 Ouvrir dans MetaMask
-              </a>
+              </button>
               <p className="text-center text-[10px] text-white/40">
                 L'app s'ouvrira dans le navigateur MetaMask pour une connexion directe
               </p>
@@ -178,14 +184,12 @@ export function RewardsDashboard() {
               <p className="text-sm text-white/40">
                 Ouvre l'app dans le navigateur MetaMask pour connecter ton wallet.
               </p>
-              <a
-                href={MM_DEEPLINK}
-                target="_blank"
-                rel="noopener noreferrer"
+              <button
+                onClick={openInMetaMask}
                 className="inline-flex items-center gap-2 rounded-xl bg-[#F6851B] px-6 py-3 text-sm font-bold text-white"
               >
                 Ouvrir dans MetaMask
-              </a>
+              </button>
             </div>
           ) : (
             <p className="text-sm text-white/40">

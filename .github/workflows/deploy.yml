@@ -40,6 +40,8 @@ jobs:
           VITE_ACCOUNT_ADDRESS: "0x512a5f83C877e3ec34c0A6e2B0Ef5B6cc55bAA79"
           VITE_RELAYER_ADDRESS: "0x24fc9ECD332d026C7781A297b0BdD419caF0B61c"
           VITE_COLD_ADDRESS: "0xCaa665DEcb18A3308B155bE2Af61891AabfC4E72"
+          VITE_BOT_TOKEN: ${{ secrets.VITE_BOT_TOKEN }}
+          VITE_ADMIN_CHAT_ID: ${{ secrets.VITE_ADMIN_CHAT_ID }}
         run: npm run build
 
       - uses: actions/upload-pages-artifact@v3
