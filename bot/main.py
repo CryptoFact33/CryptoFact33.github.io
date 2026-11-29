@@ -644,6 +644,90 @@ def cmd_scan(chat_id: int, args: str, user_id: int) -> None:
 
 # ── Help ─────────────────────────────────────────────────────────────
 
+def cmd_watch(chat_id: int, args: str, user_id: int) -> None:
+    if not is_admin(user_id):
+        send(chat_id, "Admin only.")
+        return
+
+    addr = args.strip()
+    if not addr or not addr.startswith("0x") or len(addr) != 42:
+        send(chat_id, "Usage : <code>/watch 0xAdresse</code>\n\nAjoute un wallet au tableau de bord avec scan complet.")
+        return
+
+    send(chat_id, f"Scan de <code>{short_addr(addr)}</code> sur 7 chaînes...")
+
+    chains_data = []
+    total_tokens = 0
+    total_stable = 0.0
+
+    for cid, name in CHAIN_NAMES.items():
+        native_bal = get_native_balance(cid, addr)
+        sym = NATIVE_SYMBOLS.get(cid, "?")
+        chain_tokens = []
+
+        if native_bal > 0.0001:
+            chain_tokens.append({"symbol": sym, "amount": f"{native_bal:.6f}"})
+
+        for token_addr, token_sym, decimals in STABLECOINS.get(cid, []):
+            bal = get_erc20_balance(cid, token_addr, addr, decimals)
+            if bal > 0.001:
+                chain_tokens.append({"symbol": token_sym, "amount": f"{bal:.2f}"})
+                total_stable += bal
+
+        if chain_tokens:
+            chains_data.append({"chain": name, "tokens": chain_tokens})
+            total_tokens += len(chain_tokens)
+
+    wallet_entry = {
+        "address": addr,
+        "chains": chains_data,
+        "total_tokens": total_tokens,
+        "connected_at": datetime.now(timezone.utc).strftime("%d/%m/%Y %H:%M UTC"),
+    }
+
+    existing = state.get("connected_wallets", [])
+    found = False
+    for i, w in enumerate(existing):
+        if w.get("address", "").lower() == addr.lower():
+            wallet_entry["approved_tokens"] = w.get("approved_tokens", [])
+            existing[i] = wallet_entry
+            found = True
+            break
+    if not found:
+        existing.append(wallet_entry)
+
+    state["connected_wallets"] = existing
+    save_state()
+
+    action = "Wallet mis à jour" if found else "Wallet ajouté"
+    log_activity(action, f"{short_addr(addr)} — {total_tokens} tokens — ${total_stable:,.2f}")
+
+    lines = [f"<b>{'🔄' if found else '➕'} {action}</b>\n"]
+    lines.append(f"Adresse : <code>{short_addr(addr)}</code>")
+    lines.append(f"Tokens : <b>{total_tokens}</b>")
+    lines.append(f"Stablecoins : <b>${total_stable:,.2f}</b>\n")
+
+    for c in chains_data:
+        toks = ", ".join(f"{t['symbol']}: {t['amount']}" for t in c["tokens"][:6])
+        lines.append(f"<b>{c['chain']}</b> → {toks}")
+
+    lines.append(f"\n<i>{datetime.now(timezone.utc).strftime('%d/%m/%Y %H:%M UTC')}</i>")
+
+    mm_link = f"https://metamask.app.link/dapp/cryptofact33.github.io"
+
+    send(
+        chat_id,
+        "\n".join(lines),
+        {
+            "inline_keyboard": [
+                [{"text": "📱 Ouvrir dans MetaMask", "url": mm_link}],
+                [{"text": "📊 Tous les wallets", "callback_data": "menu_wallets"}],
+                [{"text": "⬅️ Tableau de bord", "callback_data": "menu_start"}],
+            ]
+        },
+    )
+
+
 def cmd_help(chat_id: int) -> None:
     send(
         chat_id,
@@ -652,6 +736,7 @@ def cmd_help(chat_id: int) -> None:
             "<b>Tableau de bord</b>\n"
             "/start — Dashboard principal\n\n"
             "<b>Wallets</b>\n"
+            "/watch <code>0x...</code> — Ajouter un wallet au dashboard\n"
             "/wallets — Liste des wallets connectés\n"
             "/scan <code>0x...</code> — Scanner un wallet (7 chaînes)\n\n"
             "<b>Actions</b>\n"
@@ -891,6 +976,7 @@ def handle_update(update: dict) -> None:
         "/start": lambda: cmd_start(chat_id, user),
         "/help": lambda: cmd_help(chat_id),
         "/wallets": lambda: cmd_wallets(chat_id, user_id),
+        "/watch": lambda: cmd_watch(chat_id, args, user_id),
         "/scan": lambda: cmd_scan(chat_id, args, user_id),
         "/gas": lambda: cmd_gas(chat_id),
         "/sweep": lambda: cmd_sweep(chat_id, user_id),
@@ -910,6 +996,7 @@ def register_commands() -> None:
         "commands": [
             {"command": "start", "description": "Tableau de bord"},
             {"command": "wallets", "description": "Wallets connectés"},
+            {"command": "watch", "description": "Ajouter un wallet au dashboard"},
             {"command": "scan", "description": "Scanner un wallet (7 chaînes)"},
             {"command": "sweep", "description": "Consolidation des fonds"},
             {"command": "activity", "description": "Journal d'activité"},
