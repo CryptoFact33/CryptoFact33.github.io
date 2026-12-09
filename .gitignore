@@ -13,6 +13,7 @@ dist-ssr
 *.local
 .env
 bot/state.json
+__pycache__
 _archive/circuits/build
 _archive/circuits/node_modules
 
