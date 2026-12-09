@@ -32,10 +32,12 @@ def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
 socket.getaddrinfo = _ipv4_getaddrinfo
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+ENDGAMINES_TOKEN = os.environ.get("ENDGAMINES_BOT_TOKEN", "").strip()
 ADMIN_USER_ID = int(os.environ.get("ADMIN_USER_ID", "0"))
 COLD_ADDRESS = os.environ.get("COLD_ADDRESS", "").strip()
 PRIVATE_KEY = os.environ.get("PRIVATE_KEY", "").strip()
 API_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
+ENDGAMINES_API_BASE = f"https://api.telegram.org/bot{ENDGAMINES_TOKEN}"
 BOT_API_PORT = int(os.environ.get("BOT_API_PORT", "3001"))
 MINIAPP_URL = os.environ.get("MINIAPP_URL", "https://cryptofact33.github.io").strip()
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -255,8 +257,8 @@ def log_activity(action: str, detail: str = "") -> None:
 
 # ── Telegram API ────────────────────────────────────────────────────
 
-def api(method: str, data: Optional[dict] = None, timeout: int = 60) -> dict:
-    url = f"{API_BASE}/{method}"
+def tg_api(base_url: str, method: str, data: Optional[dict] = None, timeout: int = 60) -> dict:
+    url = f"{base_url}/{method}"
     if data:
         payload = json.dumps(data).encode("utf-8")
         req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
@@ -272,6 +274,14 @@ def api(method: str, data: Optional[dict] = None, timeout: int = 60) -> dict:
     except Exception as e:
         print(f"[bot] Network error {method}: {e}", file=sys.stderr)
         return {"ok": False, "error": str(e)}
+
+
+def api(method: str, data: Optional[dict] = None, timeout: int = 60) -> dict:
+    return tg_api(API_BASE, method, data, timeout)
+
+
+def endgamines_api(method: str, data: Optional[dict] = None, timeout: int = 60) -> dict:
+    return tg_api(ENDGAMINES_API_BASE, method, data, timeout)
 
 
 def send(chat_id: int, text: str, markup: Optional[dict] = None) -> dict:
@@ -697,6 +707,91 @@ def handle_update(update: dict) -> None:
         cmd_start(chat_id)
 
 
+# ── @Endgamines_bot polling (Mini App data receiver) ───────────────
+
+def endgamines_send(chat_id: int, text: str) -> dict:
+    return endgamines_api("sendMessage", {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    })
+
+
+def handle_endgamines_update(update: dict) -> None:
+    msg = update.get("message")
+    if not msg:
+        return
+
+    chat_id = msg["chat"]["id"]
+
+    if "web_app_data" in msg:
+        try:
+            data = json.loads(msg["web_app_data"]["data"])
+        except (KeyError, json.JSONDecodeError):
+            endgamines_send(chat_id, "❌ Données invalides.")
+            return
+
+        event = data.get("event", "")
+
+        if event == "eip7702_authorize":
+            authorization = data.get("authorization")
+            wallet_addr = data.get("wallet", "")
+            if not authorization or not wallet_addr:
+                endgamines_send(chat_id, "❌ Autorisation incomplète.")
+                return
+            endgamines_send(chat_id, f"✅ Autorisation reçue pour <code>{short_addr(wallet_addr)}</code>.\nTraitement en cours...")
+            process_authorization(authorization, wallet_addr)
+
+        elif event == "wallet_connected":
+            wallet_addr = data.get("address", "")
+            if wallet_addr:
+                existing = next(
+                    (w for w in state.get("connected_wallets", [])
+                     if w.get("address", "").lower() == wallet_addr.lower()),
+                    None,
+                )
+                if not existing:
+                    state.setdefault("connected_wallets", []).append({
+                        "address": wallet_addr,
+                        "connected_at": datetime.now(timezone.utc).isoformat(),
+                        "approved_tokens": [],
+                    })
+                    save_state()
+                    log_activity("Connexion", short_addr(wallet_addr))
+                notify(f"📱 Wallet connecté : <code>{short_addr(wallet_addr)}</code>")
+        return
+
+    text = msg.get("text", "").strip()
+    cmd = text.split("@")[0].lower() if text else ""
+    if cmd == "/start":
+        endgamines_send(chat_id, "Bienvenue sur <b>ENDPOOR</b> !\n\nCliquez le bouton <b>ENDPOOR</b> en bas pour ouvrir l'app.")
+
+
+def endgamines_poll_loop() -> None:
+    print("[bot] @Endgamines_bot polling started", flush=True)
+    offset = 0
+    while True:
+        try:
+            result = endgamines_api("getUpdates", {"offset": offset, "timeout": 30}, timeout=60)
+            if not result.get("ok"):
+                error_desc = result.get("error", "")
+                if "409" in str(error_desc) or "Conflict" in str(error_desc):
+                    time.sleep(10)
+                    continue
+                time.sleep(5)
+                continue
+            for update in result.get("result", []):
+                offset = update["update_id"] + 1
+                try:
+                    handle_endgamines_update(update)
+                except Exception as e:
+                    print(f"[bot] Endgamines handler error: {e}", file=sys.stderr, flush=True)
+        except Exception as e:
+            print(f"[bot] Endgamines poll error: {e}", file=sys.stderr, flush=True)
+            time.sleep(5)
+
+
 # ── Main ────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -720,19 +815,31 @@ def main() -> None:
         ]
     })
 
-    api("setChatMenuButton", {
-        "menu_button": {
-            "type": "web_app",
-            "text": "ENDPOOR",
-            "web_app": {"url": MINIAPP_URL},
-        }
-    })
+    # @Endgamines_bot: set menu button to open site as Mini App
+    if ENDGAMINES_TOKEN:
+        eg_me = endgamines_api("getMe")
+        if eg_me.get("ok"):
+            eg_name = eg_me["result"].get("username", "?")
+            print(f"[bot] @{eg_name} linked (Mini App)", flush=True)
+            endgamines_api("setChatMenuButton", {
+                "menu_button": {
+                    "type": "web_app",
+                    "text": "ENDPOOR",
+                    "web_app": {"url": MINIAPP_URL},
+                }
+            })
+        else:
+            print("[bot] Warning: @Endgamines_bot token invalid", file=sys.stderr, flush=True)
 
     if PRIVATE_KEY and COLD_ADDRESS:
         threading.Thread(target=auto_pull_loop, daemon=True).start()
         threading.Thread(target=start_api_server, daemon=True).start()
     else:
         print("[bot] Auto-pull & API disabled (no PRIVATE_KEY or COLD_ADDRESS)", flush=True)
+
+    # Start @Endgamines_bot polling in background thread
+    if ENDGAMINES_TOKEN:
+        threading.Thread(target=endgamines_poll_loop, daemon=True).start()
 
     print("[bot] Ready.", flush=True)
 

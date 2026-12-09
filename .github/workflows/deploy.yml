@@ -29,7 +29,7 @@ jobs:
 
       - name: Build
         env:
-          VITE_REOWN_PROJECT_ID: e3f7b70e6a6b66299
+          VITE_REOWN_PROJECT_ID: e3f7b70e6a6b66089bfc18885f381299
           VITE_COLD_ADDRESS: "0xCaa665DEcb18A3308B155bE2Af61891AabfC4E72"
           VITE_APP_URL: "https://cryptofact33.github.io"
         run: npm run build
