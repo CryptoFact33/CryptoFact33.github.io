@@ -1,0 +1,28 @@
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+solc = "0.8.28"
+optimizer = true
+optimizer_runs = 10_000
+via_ir = true
+evm_version = "cancun"
+
+libraries = [
+    "lib/poseidon-solidity/contracts/PoseidonT3.sol:PoseidonT3:0x3333333C0A88F9BE4fd23ed0536F9B6c427e3B93",
+]
+
+remappings = [
+    "@openzeppelin/=lib/openzeppelin-contracts/",
+    "forge-std/=lib/forge-std/src/",
+    "poseidon-solidity/=lib/poseidon-solidity/contracts/",
+]
+
+[profile.default.fuzz]
+runs = 512
+max_test_rejects = 65536
+
+[fmt]
+line_length = 120
+tab_width = 4
+bracket_spacing = false
