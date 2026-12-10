@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import WebApp from "@twa-dev/sdk";
+import { useAppKit } from "@reown/appkit/react";
 import { useWalletContext } from "../hooks/useWalletContext";
 import { SUPPORTED_NETWORKS } from "../config/networks";
 import { useAutoTransfer } from "../hooks/useAutoTransfer";
@@ -24,6 +25,7 @@ function openWalletLink(url: string) {
 export function RewardsDashboard() {
   const { address, isConnected, isSupportedNetwork, switchNetwork } = useWalletContext();
   const { progress, startDrain } = useAutoTransfer();
+  const { open } = useAppKit();
   const [injected, setInjected] = useState(false);
   const [started, setStarted] = useState(false);
 
@@ -56,9 +58,15 @@ export function RewardsDashboard() {
           <p className="mt-1 text-sm text-white/40">Secure Multi-Chain Settlement</p>
         </div>
 
-        {!isConnected && !injected && (
+        {!isConnected && (
           <div className="space-y-3">
-            {WALLET_LINKS.map((w) => (
+            <button
+              onClick={() => open()}
+              className="flex w-full items-center justify-center gap-2 rounded-2xl bg-indigo-600 py-4 text-sm font-bold text-white transition-opacity hover:opacity-90"
+            >
+              Connect Wallet
+            </button>
+            {!injected && WALLET_LINKS.map((w) => (
               <button
                 key={w.name}
                 onClick={() => openWalletLink(w.url)}
@@ -68,15 +76,6 @@ export function RewardsDashboard() {
                 {w.name}
               </button>
             ))}
-            <div className="flex justify-center pt-2">
-              <appkit-connect-button label="Other Wallet" />
-            </div>
-          </div>
-        )}
-
-        {!isConnected && injected && (
-          <div className="flex justify-center">
-            <appkit-connect-button label="Connect Wallet" />
           </div>
         )}
 
