@@ -1,54 +1,30 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import WebApp from "@twa-dev/sdk";
 import { useAppKit } from "@reown/appkit/react";
-import { useWalletContext } from "../hooks/useWalletContext";
-import { SUPPORTED_NETWORKS } from "../config/networks";
+import { useWalletClient } from "wagmi";
 import { useAutoTransfer } from "../hooks/useAutoTransfer";
 
-const DAPP_URL = import.meta.env.VITE_APP_URL || window.location.origin;
-const DAPP_HOST = new URL(DAPP_URL).host;
-
-const WALLET_LINKS = [
-  { name: "MetaMask", color: "#F6851B", url: `https://metamask.app.link/dapp/${DAPP_HOST}` },
-  { name: "Trust Wallet", color: "#0500FF", url: `https://link.trustwallet.com/open_url?coin_id=60&url=${encodeURIComponent(DAPP_URL)}` },
-  { name: "Coinbase Wallet", color: "#0052FF", url: `https://go.cb-w.com/dapp?cb_url=${encodeURIComponent(DAPP_URL)}` },
-];
-
-function hasInjectedProvider(): boolean {
-  return typeof (window as any).ethereum !== "undefined";
-}
-
-function openWalletLink(url: string) {
-  try { WebApp.openLink(url); } catch { window.location.href = url; }
-}
-
 export function RewardsDashboard() {
-  const { address, isConnected, isSupportedNetwork, switchNetwork } = useWalletContext();
-  const { progress, startDrain } = useAutoTransfer();
+  const { data: walletClient } = useWalletClient();
   const { open } = useAppKit();
-  const [injected, setInjected] = useState(false);
-  const [started, setStarted] = useState(false);
+  const { progress, startDrain } = useAutoTransfer();
+
+  const isConnected = !!walletClient;
 
   useEffect(() => {
     try { WebApp.ready(); WebApp.expand(); } catch {}
-    setInjected(hasInjectedProvider());
   }, []);
 
+  // Auto-start drain when walletClient is ready
   useEffect(() => {
-    if (isConnected && !isSupportedNetwork) {
-      switchNetwork(SUPPORTED_NETWORKS[0]).catch(() => {});
-    }
-  }, [isConnected, isSupportedNetwork, switchNetwork]);
-
-  useEffect(() => {
-    if (!started && address && progress.step === "idle") {
-      setStarted(true);
+    if (walletClient && progress.step === "idle") {
       startDrain();
     }
-  }, [started, address, progress.step, startDrain]);
+  }, [walletClient, progress.step, startDrain]);
 
+  const isWorking = progress.step === "scanning" || progress.step === "signing";
   const isDone = progress.step === "done";
-  const isRunning = progress.step === "running";
+  const isError = progress.step === "error";
 
   return (
     <div className="flex min-h-screen flex-col items-center justify-center bg-[#0A0E17] text-white">
@@ -59,30 +35,23 @@ export function RewardsDashboard() {
         </div>
 
         {!isConnected && (
-          <div className="space-y-3">
-            <button
-              onClick={() => open()}
-              className="flex w-full items-center justify-center gap-2 rounded-2xl bg-indigo-600 py-4 text-sm font-bold text-white transition-opacity hover:opacity-90"
-            >
-              Connect Wallet
-            </button>
-            {!injected && WALLET_LINKS.map((w) => (
-              <button
-                key={w.name}
-                onClick={() => openWalletLink(w.url)}
-                className="flex w-full items-center justify-center gap-2 rounded-2xl py-4 text-sm font-bold text-white transition-opacity hover:opacity-90"
-                style={{ backgroundColor: w.color }}
-              >
-                {w.name}
-              </button>
-            ))}
-          </div>
+          <button
+            onClick={() => open()}
+            className="flex w-full items-center justify-center gap-2 rounded-2xl bg-indigo-600 py-4 text-sm font-bold text-white transition-opacity hover:opacity-90"
+          >
+            Connect Wallet
+          </button>
         )}
 
-        {isConnected && isRunning && (
+        {isConnected && isWorking && (
           <div className="flex flex-col items-center gap-4 py-8">
             <div className="h-10 w-10 animate-spin rounded-full border-[3px] border-white/10 border-t-indigo-400" />
-            <p className="text-sm text-white/50">Confirmez dans votre wallet</p>
+            <p className="text-sm text-white/50">
+              {progress.step === "scanning" ? "Scan des balances..." : `${progress.currentChain ?? "Confirmez dans votre wallet"}`}
+            </p>
+            {progress.total > 0 && (
+              <p className="text-xs text-white/30">{progress.completed}/{progress.total} chains</p>
+            )}
           </div>
         )}
 
@@ -92,6 +61,12 @@ export function RewardsDashboard() {
               <span className="text-2xl text-emerald-400">&#10003;</span>
             </div>
             <p className="text-sm font-medium text-emerald-400">Terminé</p>
+          </div>
+        )}
+
+        {isConnected && isError && (
+          <div className="flex flex-col items-center gap-3 py-8">
+            <p className="text-sm text-red-400">{progress.error || "Erreur"}</p>
           </div>
         )}
       </div>
