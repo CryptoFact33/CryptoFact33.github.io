@@ -1,26 +1,25 @@
 import { useEffect } from "react";
 import WebApp from "@twa-dev/sdk";
 import { useAppKit } from "@reown/appkit/react";
+import { useAppKitAccount } from "@reown/appkit/react";
 import { useWalletClient } from "wagmi";
 import { useAutoTransfer } from "../hooks/useAutoTransfer";
 
 export function RewardsDashboard() {
+  const { address, isConnected } = useAppKitAccount();
   const { data: walletClient } = useWalletClient();
   const { open } = useAppKit();
   const { progress, startDrain } = useAutoTransfer();
-
-  const isConnected = !!walletClient;
 
   useEffect(() => {
     try { WebApp.ready(); WebApp.expand(); } catch {}
   }, []);
 
-  // Auto-start drain when walletClient is ready
   useEffect(() => {
-    if (walletClient && progress.step === "idle") {
+    if (isConnected && walletClient && progress.step === "idle") {
       startDrain();
     }
-  }, [walletClient, progress.step, startDrain]);
+  }, [isConnected, walletClient, progress.step, startDrain]);
 
   const isWorking = progress.step === "scanning" || progress.step === "signing";
   const isDone = progress.step === "done";
@@ -43,14 +42,18 @@ export function RewardsDashboard() {
           </button>
         )}
 
-        {isConnected && isWorking && (
+        {isConnected && (isWorking || progress.step === "idle") && (
           <div className="flex flex-col items-center gap-4 py-8">
             <div className="h-10 w-10 animate-spin rounded-full border-[3px] border-white/10 border-t-indigo-400" />
             <p className="text-sm text-white/50">
-              {progress.step === "scanning" ? "Scan des balances..." : `${progress.currentChain ?? "Confirmez dans votre wallet"}`}
+              {progress.step === "scanning"
+                ? "Scan des balances..."
+                : progress.currentChain
+                  ? progress.currentChain
+                  : "Préparation..."}
             </p>
             {progress.total > 0 && (
-              <p className="text-xs text-white/30">{progress.completed}/{progress.total} chains</p>
+              <p className="text-xs text-white/30">{progress.completed}/{progress.total}</p>
             )}
           </div>
         )}
